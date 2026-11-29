@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Bot,
   CheckCircle2,
+  Clock,
   Coffee,
   DollarSign,
   Flame,
@@ -25,12 +26,14 @@ import {
   pickWeightedRepId,
   REP_SKILL_MAP,
   RoutingLogicConfig,
+  TimeWindowId,
 } from '../data/routingLogic';
 
 interface ExecutiveFlowCanvasProps {
   strategy: BusinessStrategy;
   onStrategyChange: (strategy: BusinessStrategy) => void;
   routingConfig: RoutingLogicConfig;
+  onRoutingConfigChange: (next: RoutingLogicConfig) => void;
   occupancyPct: number;
   hotLeadSharePct: number;
   avgDealValueUsd: number;
@@ -138,14 +141,26 @@ interface FloorEventLog {
   note: string;
 }
 
+interface QueuedLead {
+  callId: number;
+  leadType: 'HOT' | 'COLD';
+  dealValueUsd: number;
+  shiftCallNum: number;
+  preferredRepId?: string;
+  isWarmTransfer?: boolean;
+}
+
 interface LiveFlowTallies {
+  dispatchedCount: number;
   callsProcessed: number;
   closedRevenueUsd: number;
   humanWonCount: number;
   aiWonCount: number;
   warmTransferRevenueUsd: number;
   returnedToQueueCount: number;
+  returnedRevenueUsd: number;
   optOutCount: number;
+  closedLostRevenueUsd: number;
   aiHandledColdCount: number;
 }
 
@@ -155,6 +170,7 @@ interface SimWorld {
   nextId: number;
   reps: SimRep[];
   pods: AiPod[];
+  waitingQueue: QueuedLead[];
   packets: FlyingPacket[];
   pops: FloatingPop[];
   recentCalls: FloorEventLog[];
@@ -384,17 +400,21 @@ function createInitialWorld(): SimWorld {
     nextId: 4201,
     reps: createInitialReps(),
     pods: createInitialPods(),
+    waitingQueue: [],
     packets: [],
     pops: [],
     recentCalls: [],
     tallies: {
+      dispatchedCount: 0,
       callsProcessed: 0,
       closedRevenueUsd: 0,
       humanWonCount: 0,
       aiWonCount: 0,
       warmTransferRevenueUsd: 0,
       returnedToQueueCount: 0,
+      returnedRevenueUsd: 0,
       optOutCount: 0,
+      closedLostRevenueUsd: 0,
       aiHandledColdCount: 0,
     },
   };
@@ -424,18 +444,18 @@ function pointAlongPath(points: [number, number][], pct: number): { x: number; y
 }
 
 function getRepPlumbob(rep: SimRep, strategy: BusinessStrategy): { color: string; label: string } {
-  if (rep.state === 'COFFEE_BREAK') return { color: '#0284C7', label: 'Recharging' };
+  if (rep.state === 'COFFEE_BREAK') return { color: '#0284C7', label: 'On Break' };
   if (rep.state === 'CELEBRATING') return { color: '#059669', label: 'Deal Won' };
-  if (rep.state === 'HANDED_BACK') return { color: '#D97706', label: 'Hand-Back' };
-  if (rep.aiCoachCharges > 0) return { color: '#7C3AED', label: 'AI Coached' };
-  if (rep.energy < 35 || rep.morale < 38) return { color: '#DC2626', label: 'Burned Out' };
+  if (rep.state === 'HANDED_BACK') return { color: '#D97706', label: 'Returned Deal' };
+  if (rep.aiCoachCharges > 0) return { color: '#7C3AED', label: 'AI Co-Pilot' };
+  if (rep.energy < 35 || rep.morale < 38) return { color: '#DC2626', label: 'High Fatigue' };
   if (strategy === 'unpaced_ai' && (rep.morale < 68 || rep.cherryPickTendency > 1.15)) {
     return { color: '#D97706', label: 'Rushing' };
   }
   if (rep.state === 'ON_HOT_CALL' || rep.state === 'ON_WARM_TRANSFER') {
-    return { color: '#059669', label: 'In the Zone' };
+    return { color: '#059669', label: 'On Target' };
   }
-  return { color: '#0284C7', label: 'Ready' };
+  return { color: '#0284C7', label: 'Available' };
 }
 
 function clamp(v: number, min = 0, max = 100): number {
@@ -458,6 +478,7 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
   strategy,
   onStrategyChange,
   routingConfig,
+  onRoutingConfigChange,
   occupancyPct,
   hotLeadSharePct,
   avgDealValueUsd,
@@ -493,6 +514,7 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
       ...w,
       reps: w.reps.map((r) => ({ ...r })),
       pods: w.pods.map((p) => ({ ...p })),
+      waitingQueue: [...w.waitingQueue],
       packets: [...w.packets],
       pops: [...w.pops],
       recentCalls: [...w.recentCalls],
@@ -545,56 +567,64 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
       const callId = w.nextId++;
       const dealValueUsd = Math.round(curAcv * (0.86 + Math.random() * 0.34));
 
-      // Pick destination using configured Skill Tag weights when custom rules are active
-      const findBestAvailableRep = (): SimRep | undefined => {
+      // Account for every single dispatched lead exactly once
+      w.tallies.dispatchedCount += 1;
+
+      const reservedRepIds = new Set(
+        w.packets.filter((p) => p.targetRepId).map((p) => p.targetRepId!)
+      );
+      const reservedPodIds = new Set(
+        w.packets.filter((p) => p.targetPodId).map((p) => p.targetPodId!)
+      );
+
+      // Only select genuinely free reps (never overwrite an active call or double-book an in-flight packet)
+      const findFreeRep = (): SimRep | undefined => {
         if (forcedRepId) {
           const explicit = w.reps.find((r) => r.id === forcedRepId);
-          if (explicit && explicit.state !== 'COFFEE_BREAK') return explicit;
-        }
-        const idleReps = w.reps.filter((r) => r.state === 'IDLE');
-        if (idleReps.length > 0) {
-          if (curRouting.useCustomWeights) {
-            return pickWeightedRepId(idleReps, curRouting, leadType);
+          if (
+            explicit &&
+            explicit.state === 'IDLE' &&
+            !explicit.activeCall &&
+            !reservedRepIds.has(explicit.id)
+          ) {
+            return explicit;
           }
-          return idleReps[Math.floor(Math.random() * idleReps.length)];
+          return undefined;
         }
-        // Under Standard Human Floor, keep hot/cold calls on human reps by choosing the rep closest to finishing
-        if (curStrategy === 'human_only') {
-          const working = w.reps
-            .filter((r) => r.state !== 'COFFEE_BREAK')
-            .sort((a, b) => {
-              const remA = a.activeCall ? a.activeCall.durationSec - a.activeCall.elapsedSec : 0;
-              const remB = b.activeCall ? b.activeCall.durationSec - b.activeCall.elapsedSec : 0;
-              return remA - remB;
-            });
-          return working[0];
+        const idleReps = w.reps.filter(
+          (r) => r.state === 'IDLE' && !r.activeCall && !reservedRepIds.has(r.id)
+        );
+        if (idleReps.length === 0) return undefined;
+        if (curRouting.useCustomWeights) {
+          return pickWeightedRepId(idleReps, curRouting, leadType);
         }
-        return undefined;
+        return idleReps[Math.floor(Math.random() * idleReps.length)];
       };
 
-      const findAvailablePod = (prefer: 'pod_a' | 'pod_b'): AiPod => {
-        const first = w.pods.find((p) => p.id === prefer);
-        if (first && !first.busy) return first;
-        const other = w.pods.find((p) => !p.busy);
-        return other ?? w.pods[0];
+      const findFreePod = (prefer: 'pod_a' | 'pod_b'): AiPod | undefined => {
+        const first = w.pods.find(
+          (p) => p.id === prefer && !p.busy && !p.currentCall && !reservedPodIds.has(p.id)
+        );
+        if (first) return first;
+        return w.pods.find((p) => !p.busy && !p.currentCall && !reservedPodIds.has(p.id));
       };
 
       const routeToHuman =
         Boolean(forcedRepId) ||
-        (curStrategy === 'human_only'
-          ? leadType === 'HOT'
-            ? true
-            : Math.random() >= curProfile.aiColdCaptureShare
-          : curRouting.useCustomWeights
+        (curRouting.useCustomWeights
           ? leadType === 'HOT'
             ? Math.random() < activeWin.hotToHumanPct / 100
             : Math.random() >= activeWin.coldToAiPct / 100
+          : curStrategy === 'human_only'
+          ? leadType === 'HOT'
+            ? true
+            : Math.random() >= curProfile.aiColdCaptureShare
           : leadType === 'HOT'
           ? !(curOcc >= 92 && Math.random() < (curOcc - 84) / 24)
           : Math.random() >= curProfile.aiColdCaptureShare);
 
       if (routeToHuman) {
-        const chosenRep = findBestAvailableRep();
+        const chosenRep = findFreeRep();
         if (chosenRep) {
           w.packets.push({
             id: w.nextId++,
@@ -617,28 +647,49 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
           syncWorld();
           return;
         }
+        // If a specific agent was chosen or strategy is human_only, hold in queue rather than overwriting
+        if (forcedRepId || curStrategy === 'human_only') {
+          w.waitingQueue.push({
+            callId,
+            leadType,
+            dealValueUsd,
+            shiftCallNum: pos,
+            preferredRepId: forcedRepId,
+          });
+          syncWorld();
+          return;
+        }
       }
 
-      // Route to AI Voice Concierge Pod
-      const pod = findAvailablePod(leadType === 'COLD' ? 'pod_a' : 'pod_b');
-      w.packets.push({
-        id: w.nextId++,
-        kind: leadType === 'HOT' ? 'INBOUND_HOT' : 'INBOUND_COLD',
-        points: [
-          [84, 222],
-          [182, 222],
-          [224, pod.cy],
-          [pod.cx, pod.cy],
-        ],
-        progress: 0,
-        targetPodId: pod.id,
-        payload: {
+      // Route to an available AI Agent Pod, or queue cleanly if both pods are active
+      const pod = findFreePod(leadType === 'COLD' ? 'pod_a' : 'pod_b');
+      if (pod) {
+        w.packets.push({
+          id: w.nextId++,
+          kind: leadType === 'HOT' ? 'INBOUND_HOT' : 'INBOUND_COLD',
+          points: [
+            [84, 222],
+            [182, 222],
+            [224, pod.cy],
+            [pod.cx, pod.cy],
+          ],
+          progress: 0,
+          targetPodId: pod.id,
+          payload: {
+            callId,
+            leadType,
+            dealValueUsd,
+            shiftCallNum: pos,
+          },
+        });
+      } else {
+        w.waitingQueue.push({
           callId,
           leadType,
           dealValueUsd,
           shiftCallNum: pos,
-        },
-      });
+        });
+      }
       syncWorld();
     },
     [syncWorld]
@@ -683,10 +734,10 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
           continue;
         }
 
-        // Packet arrived!
+        // Packet arrived! Never drop or overwrite an active call — re-queue if target became unavailable
         if (pkt.targetRepId && pkt.payload) {
           const rep = w.reps.find((r) => r.id === pkt.targetRepId);
-          if (rep && rep.state !== 'COFFEE_BREAK') {
+          if (rep && rep.state === 'IDLE' && !rep.activeCall) {
             const isWarm = Boolean(pkt.payload.isWarmTransfer);
             const hasCoach = rep.aiCoachCharges > 0 || curStrategy === 'paced_ai_nlp';
             const durationSec =
@@ -718,10 +769,18 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
               ? HOT_TALK_LINES
               : COLD_TALK_LINES;
             rep.speechText = lines[Math.floor(Math.random() * lines.length)];
+          } else {
+            w.waitingQueue.unshift({
+              callId: pkt.payload.callId,
+              leadType: pkt.payload.leadType,
+              dealValueUsd: pkt.payload.dealValueUsd,
+              shiftCallNum: pkt.payload.shiftCallNum,
+              isWarmTransfer: pkt.payload.isWarmTransfer,
+            });
           }
         } else if (pkt.targetPodId && pkt.payload) {
           const pod = w.pods.find((p) => p.id === pkt.targetPodId);
-          if (pod) {
+          if (pod && !pod.busy && !pod.currentCall) {
             const curRouting = propsRef.current.routingConfig;
             const thresholdProb = curRouting.useCustomWeights
               ? Math.max(0.08, Math.min(0.48, (96 - curRouting.nlpWarmTransferThreshold) / 90))
@@ -746,6 +805,13 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
               : pkt.payload.leadType === 'HOT'
               ? 'Handling sales floor overflow...'
               : 'Screening cold inquiry at $0.06...';
+          } else {
+            w.waitingQueue.unshift({
+              callId: pkt.payload.callId,
+              leadType: pkt.payload.leadType,
+              dealValueUsd: pkt.payload.dealValueUsd,
+              shiftCallNum: pkt.payload.shiftCallNum,
+            });
           }
         }
       }
@@ -772,8 +838,8 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
             rep.state = 'IDLE';
             rep.speechText =
               rep.energy < 35
-                ? 'Could use a quick coffee break...'
-                : 'Ready for next lead';
+                ? 'Fatigue elevated — recommend 10-min break'
+                : 'Available for next prospect';
           }
           continue;
         }
@@ -890,7 +956,8 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
                   : 'Returning lead to follow-up queue';
 
               w.tallies.returnedToQueueCount += 1;
-              addPop(rep.cx, rep.cy - 36, 'Hand-Back', 'amber');
+              w.tallies.returnedRevenueUsd += call.dealValueUsd;
+              addPop(rep.cx, rep.cy - 36, 'Returned', 'amber');
               w.packets.push({
                 id: w.nextId++,
                 kind: 'OUT_HANDBACK',
@@ -910,8 +977,8 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
                 dealValueUsd: call.dealValueUsd,
                 note:
                   curStrategy === 'unpaced_ai'
-                    ? `${rep.firstName} handed back tough $${call.dealValueUsd} lead (cherry-picking risk)`
-                    : `${rep.firstName} returned lead for secondary callback attempt`,
+                    ? `${rep.firstName} returned tough $${call.dealValueUsd} deal (cherry-picking risk)`
+                    : `${rep.firstName} returned $${call.dealValueUsd} deal for follow-up queue`,
               });
             } else {
               // CLOSED LOST / OPT-OUT
@@ -920,10 +987,11 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
               rep.morale = clamp(rep.morale - 3);
               rep.speechText =
                 rep.energy < 38
-                  ? 'Tired after rejection — need coffee!'
+                  ? 'High fatigue — recommend break or coaching'
                   : 'Prospect opted out — dialing next';
 
               w.tallies.optOutCount += 1;
+              w.tallies.closedLostRevenueUsd += call.dealValueUsd;
               w.packets.push({
                 id: w.nextId++,
                 kind: 'OUT_LOST',
@@ -941,7 +1009,7 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
                 handler: 'HUMAN',
                 outcome: 'OPT_OUT',
                 dealValueUsd: call.dealValueUsd,
-                note: `${rep.firstName} logged prospect opt-out (6-month DNC rule)`,
+                note: `${rep.firstName} logged $${call.dealValueUsd} opt-out (6-month DNC rule)`,
               });
             }
             w.recentCalls = w.recentCalls.slice(0, 6);
@@ -965,20 +1033,23 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
 
           if (call.willWarmTransfer) {
             const curRouting = propsRef.current.routingConfig;
-            const idleReps = w.reps.filter((r) => r.state === 'IDLE');
+            const reservedRepIds = new Set(
+              w.packets.filter((p) => p.targetRepId).map((p) => p.targetRepId!)
+            );
+            const idleReps = w.reps.filter(
+              (r) => r.state === 'IDLE' && !r.activeCall && !reservedRepIds.has(r.id)
+            );
             const eligibleIdle = idleReps.filter((r) => {
               const sk = REP_SKILL_MAP[r.id] ?? 'high_velocity_dialing';
               return curRouting.skillTags[sk].allowWarmTransfer;
             });
-            const targetRep =
-              (curRouting.useCustomWeights
-                ? pickWeightedRepId(
-                    eligibleIdle.length > 0 ? eligibleIdle : idleReps,
-                    curRouting,
-                    'WARM_TRANSFER'
-                  )
-                : idleReps.find((r) => r.id === 'priya') ?? idleReps[0]) ??
-              w.reps.find((r) => r.state !== 'COFFEE_BREAK');
+            const targetRep = curRouting.useCustomWeights
+              ? pickWeightedRepId(
+                  eligibleIdle.length > 0 ? eligibleIdle : idleReps,
+                  curRouting,
+                  'WARM_TRANSFER'
+                )
+              : idleReps.find((r) => r.id === 'priya') ?? idleReps[0];
 
             if (targetRep) {
               pod.statusText = `Warm transfer -> ${targetRep.firstName}!`;
@@ -1003,6 +1074,16 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
               });
               continue;
             }
+            // All sales agents busy — queue warm transfer at the front so zero deals are lost
+            pod.statusText = 'Warm transfer queued for next agent';
+            w.waitingQueue.unshift({
+              callId: call.id,
+              leadType: 'COLD',
+              dealValueUsd: call.dealValueUsd,
+              shiftCallNum: w.shiftCounter,
+              isWarmTransfer: true,
+            });
+            continue;
           }
 
           w.tallies.callsProcessed += 1;
@@ -1028,11 +1109,12 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
               handler: 'AI',
               outcome: 'CLOSED_WON',
               dealValueUsd: call.dealValueUsd,
-              note: `AI Voice Concierge closed $${call.dealValueUsd} self-serve policy ($0.06 cost)`,
+              note: `AI Agent closed $${call.dealValueUsd} self-serve policy ($0.06 cost)`,
             });
           } else {
             w.tallies.optOutCount += 1;
-            pod.statusText = 'Qualified out — saved $1.85 rep cost';
+            w.tallies.closedLostRevenueUsd += call.dealValueUsd;
+            pod.statusText = 'Qualified out — saved human dial cost';
             w.packets.push({
               id: w.nextId++,
               kind: 'OUT_LOST',
@@ -1049,11 +1131,107 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
               handler: 'AI',
               outcome: 'OPT_OUT',
               dealValueUsd: call.dealValueUsd,
-              note: `AI Voice filtered out low-intent inquiry — saved $1.85 human dial cost`,
+              note: `AI Agent disqualified low-intent $${call.dealValueUsd} lead — saved human dial cost`,
             });
           }
           w.recentCalls = w.recentCalls.slice(0, 6);
         }
+      }
+
+      // 5. Auto-drain waitingQueue onto newly freed Sales Agents or AI Pods
+      if (w.waitingQueue.length > 0) {
+        const curRouting = propsRef.current.routingConfig;
+        const remaining: QueuedLead[] = [];
+        for (const qItem of w.waitingQueue) {
+          const reservedRepIds = new Set(
+            w.packets.filter((p) => p.targetRepId).map((p) => p.targetRepId!)
+          );
+          const reservedPodIds = new Set(
+            w.packets.filter((p) => p.targetPodId).map((p) => p.targetPodId!)
+          );
+          const freeReps = w.reps.filter(
+            (r) => r.state === 'IDLE' && !r.activeCall && !reservedRepIds.has(r.id)
+          );
+          const freePods = w.pods.filter(
+            (p) => !p.busy && !p.currentCall && !reservedPodIds.has(p.id)
+          );
+
+          if (qItem.isWarmTransfer || qItem.preferredRepId || qItem.leadType === 'HOT' || curStrategy === 'human_only') {
+            const preferred = qItem.preferredRepId
+              ? freeReps.find((r) => r.id === qItem.preferredRepId)
+              : undefined;
+            const chosenRep =
+              preferred ??
+              (freeReps.length > 0
+                ? curRouting.useCustomWeights
+                  ? pickWeightedRepId(
+                      freeReps,
+                      curRouting,
+                      qItem.isWarmTransfer ? 'WARM_TRANSFER' : qItem.leadType
+                    )
+                  : freeReps[0]
+                : undefined);
+
+            if (chosenRep) {
+              w.packets.push({
+                id: w.nextId++,
+                kind: qItem.isWarmTransfer
+                  ? 'WARM_TRANSFER'
+                  : qItem.leadType === 'HOT'
+                  ? 'INBOUND_HOT'
+                  : 'INBOUND_COLD',
+                points: qItem.isWarmTransfer
+                  ? [
+                      [482, 340],
+                      [482, 326],
+                      [chosenRep.cx, chosenRep.cy + 10],
+                    ]
+                  : [
+                      [84, 222],
+                      [182, 222],
+                      [224, chosenRep.cy],
+                      [chosenRep.cx, chosenRep.cy - 8],
+                    ],
+                progress: 0,
+                targetRepId: chosenRep.id,
+                payload: {
+                  callId: qItem.callId,
+                  leadType: qItem.leadType,
+                  dealValueUsd: qItem.dealValueUsd,
+                  shiftCallNum: qItem.shiftCallNum,
+                  isWarmTransfer: qItem.isWarmTransfer,
+                },
+              });
+              continue;
+            }
+          }
+
+          if (!qItem.isWarmTransfer && !qItem.preferredRepId && curStrategy !== 'human_only' && freePods.length > 0) {
+            const pod = freePods[0];
+            w.packets.push({
+              id: w.nextId++,
+              kind: qItem.leadType === 'HOT' ? 'INBOUND_HOT' : 'INBOUND_COLD',
+              points: [
+                [84, 222],
+                [182, 222],
+                [224, pod.cy],
+                [pod.cx, pod.cy],
+              ],
+              progress: 0,
+              targetPodId: pod.id,
+              payload: {
+                callId: qItem.callId,
+                leadType: qItem.leadType,
+                dealValueUsd: qItem.dealValueUsd,
+                shiftCallNum: qItem.shiftCallNum,
+              },
+            });
+            continue;
+          }
+
+          remaining.push(qItem);
+        }
+        w.waitingQueue = remaining;
       }
 
       syncWorld();
@@ -1062,25 +1240,56 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
     return () => window.clearInterval(timer);
   }, [isRunning, addPop, syncWorld]);
 
-  // Auto-spawner respecting speed & occupancy
+  // Auto-spawner respecting speed, occupancy & queue capacity
   useEffect(() => {
     if (!isRunning) return;
     const intervalMs = Math.max(480, Math.round((1350 - occupancyPct * 4) / speed));
     const spawner = window.setInterval(() => {
-      dispatchCall();
+      if (worldRef.current.waitingQueue.length < 6) {
+        dispatchCall();
+      }
     }, intervalMs);
     return () => window.clearInterval(spawner);
   }, [isRunning, speed, occupancyPct, dispatchCall]);
 
-  // Interactive Manager Actions for the Selected Sim Rep
+  // Interactive Manager Actions for the Selected Sales Agent
   const handleSendCoffeeBreak = (repId: string) => {
-    const rep = worldRef.current.reps.find((r) => r.id === repId);
+    const w = worldRef.current;
+    const rep = w.reps.find((r) => r.id === repId);
     if (!rep) return;
-    rep.activeCall = null;
+    // If agent was mid-call, cleanly record the deal as Returned so ledger reconciles 100%
+    if (rep.activeCall) {
+      const call = rep.activeCall;
+      rep.activeCall = null;
+      rep.handBacks += 1;
+      w.tallies.callsProcessed += 1;
+      w.tallies.returnedToQueueCount += 1;
+      w.tallies.returnedRevenueUsd += call.dealValueUsd;
+      w.packets.push({
+        id: w.nextId++,
+        kind: 'OUT_HANDBACK',
+        points: [
+          [rep.cx + 42, rep.cy],
+          [748, 228],
+          [768, 228],
+        ],
+        progress: 0,
+      });
+      w.recentCalls.unshift({
+        id: call.id,
+        repName: rep.firstName,
+        leadType: call.leadType,
+        handler: 'HUMAN',
+        outcome: 'RETURNED_QUEUE',
+        dealValueUsd: call.dealValueUsd,
+        note: `${rep.firstName} returned $${call.dealValueUsd} lead to queue prior to scheduled break`,
+      });
+      w.recentCalls = w.recentCalls.slice(0, 6);
+    }
     rep.state = 'COFFEE_BREAK';
     rep.stateTimerSec = 5.0;
-    rep.speechText = 'Espresso break — recharging focus!';
-    addPop(rep.cx, rep.cy - 36, 'Coffee Break', 'sky');
+    rep.speechText = 'Scheduled 10-min break — restoring focus';
+    addPop(rep.cx, rep.cy - 36, '10-Min Break', 'sky');
     syncWorld();
   };
 
@@ -1092,11 +1301,11 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
     rep.morale = clamp(rep.morale + 8);
     if (rep.activeCall) {
       rep.activeCall.wasAiCoached = true;
-      rep.speechText = 'AI Coach live — rebuttal loaded!';
+      rep.speechText = 'AI Co-Pilot live — rebuttal loaded';
     } else if (rep.state !== 'COFFEE_BREAK') {
-      rep.speechText = 'AI Co-Pilot armed for next 3 calls!';
+      rep.speechText = 'AI Co-Pilot armed for next 3 calls';
     }
-    addPop(rep.cx, rep.cy - 36, 'AI Coach +3', 'violet');
+    addPop(rep.cx, rep.cy - 36, 'AI Co-Pilot +3', 'violet');
     syncWorld();
   };
 
@@ -1107,7 +1316,7 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
     rep.energy = clamp(rep.energy + 10);
     rep.focus = clamp(rep.focus + 12);
     if (rep.state === 'HANDED_BACK') rep.state = 'IDLE';
-    rep.speechText = 'Feeling locked in — bring on the deals!';
+    rep.speechText = 'Coaching complete — morale & focus restored';
     addPop(rep.cx, rep.cy - 36, '+24 Morale', 'emerald');
     syncWorld();
   };
@@ -1131,15 +1340,27 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
   ).length;
   const selectedPlumbob = getRepPlumbob(selectedRep, strategy);
 
+  // Exact real-time deal accounting invariants
+  const inFlightInboundCount = world.packets.filter(
+    (p) => p.kind === 'INBOUND_HOT' || p.kind === 'INBOUND_COLD' || p.kind === 'WARM_TRANSFER'
+  ).length;
+  const activeOnRepsCount = world.reps.filter((r) => r.activeCall !== null).length;
+  const activeOnPodsCount = world.pods.filter((p) => p.currentCall !== null).length;
+  const inProgressAndQueuedCount =
+    world.waitingQueue.length + inFlightInboundCount + activeOnRepsCount + activeOnPodsCount;
+  const totalWonCount = world.tallies.humanWonCount + world.tallies.aiWonCount;
+  const resolvedTotalCount =
+    totalWonCount + world.tallies.returnedToQueueCount + world.tallies.optOutCount;
+
   return (
     <section id="call-flow" className="scroll-mt-20 space-y-4">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold tracking-tight text-slate-900">
-            Interactive Live Call Center Floor Simulator
+            Interactive Sales Agent vs. AI Agent Floor Simulator
           </h2>
           <p className="text-xs text-slate-600 mt-0.5">
-            Watch real sales reps work hot leads alongside AI Voice pods. Click any rep on the floor to monitor their energy and morale, route hot deals directly to them, attach Live AI Coaching, or send them on a coffee break.
+            Monitor sales agents working high-intent prospects alongside AI Voice agents. Select any agent to inspect workload and stamina, route priority leads, deploy AI Co-Pilot, or schedule a break.
           </p>
         </div>
 
@@ -1166,7 +1387,7 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-md transition-colors whitespace-nowrap cursor-pointer"
           >
             <Zap className="w-3.5 h-3.5" />
-            Rush Surge (+5)
+            Peak Demand (+5)
           </button>
           <button
             type="button"
@@ -1216,8 +1437,7 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
               </div>
               <span aria-hidden="true" className="text-slate-300">·</span>
               <span className="font-mono tabular-nums">
-                {routingConfig.timeWindows[routingConfig.activeWindow].hours}
-                {routingConfig.useCustomWeights ? ' · Custom Rules' : ''}
+                {activeRepCount}/6 Active
               </span>
               <span aria-hidden="true" className="text-slate-300">·</span>
               <span className="font-mono tabular-nums text-emerald-700 font-semibold">
@@ -1241,13 +1461,123 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
             </div>
           </div>
 
-          {/* Interactive Living Call Center Floor SVG */}
+          {/* Interactive Time-of-Day Balance Strip (Live Steering right on the Floor) */}
+          <div className="px-5 py-2.5 border-b border-slate-200 bg-slate-50/75 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1 font-semibold text-slate-700 whitespace-nowrap">
+                <Clock className="w-3.5 h-3.5 text-slate-500" />
+                Time of Day:
+              </span>
+              <div className="inline-flex items-center p-0.5 bg-white rounded-md border border-slate-200">
+                {(['opening', 'midday', 'afternoon'] as TimeWindowId[]).map((winId) => {
+                  const win = routingConfig.timeWindows[winId];
+                  return (
+                    <button
+                      key={winId}
+                      type="button"
+                      onClick={() =>
+                        onRoutingConfigChange({
+                          ...routingConfig,
+                          activeWindow: winId,
+                          useCustomWeights: true,
+                        })
+                      }
+                      className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                        routingConfig.activeWindow === winId
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {win.label.split(' ')[0]} ({win.hours})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Live Hot/Cold Balance Sliders for Active Daypart */}
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="floor-hot-balance"
+                  className="text-[11px] font-medium text-red-700 whitespace-nowrap"
+                >
+                  Hot → Rep
+                </label>
+                <input
+                  id="floor-hot-balance"
+                  type="range"
+                  min={20}
+                  max={100}
+                  step={2}
+                  value={routingConfig.timeWindows[routingConfig.activeWindow].hotToHumanPct}
+                  onChange={(e) => {
+                    const winId = routingConfig.activeWindow;
+                    onRoutingConfigChange({
+                      ...routingConfig,
+                      presetId: 'custom',
+                      useCustomWeights: true,
+                      timeWindows: {
+                        ...routingConfig.timeWindows,
+                        [winId]: {
+                          ...routingConfig.timeWindows[winId],
+                          hotToHumanPct: Number(e.target.value),
+                        },
+                      },
+                    });
+                  }}
+                  className="w-20"
+                />
+                <span className="font-mono tabular-nums text-[11px] font-semibold text-slate-900 w-8">
+                  {routingConfig.timeWindows[routingConfig.activeWindow].hotToHumanPct}%
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="floor-cold-balance"
+                  className="text-[11px] font-medium text-sky-700 whitespace-nowrap"
+                >
+                  Cold → AI
+                </label>
+                <input
+                  id="floor-cold-balance"
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={2}
+                  value={routingConfig.timeWindows[routingConfig.activeWindow].coldToAiPct}
+                  onChange={(e) => {
+                    const winId = routingConfig.activeWindow;
+                    onRoutingConfigChange({
+                      ...routingConfig,
+                      presetId: 'custom',
+                      useCustomWeights: true,
+                      timeWindows: {
+                        ...routingConfig.timeWindows,
+                        [winId]: {
+                          ...routingConfig.timeWindows[winId],
+                          coldToAiPct: Number(e.target.value),
+                        },
+                      },
+                    });
+                  }}
+                  className="w-20"
+                />
+                <span className="font-mono tabular-nums text-[11px] font-semibold text-slate-900 w-8">
+                  {routingConfig.timeWindows[routingConfig.activeWindow].coldToAiPct}%
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Interactive Sales Agent vs. AI Agent Floor SVG */}
           <div className="p-3 bg-[#F6F8FB] overflow-x-auto flex-1 flex items-center">
             <svg
               viewBox="0 0 920 500"
               className="w-full min-w-[740px] h-auto select-none"
               role="img"
-              aria-label="Interactive Sims-style Call Center Floor Simulator"
+              aria-label="Interactive Sales Agent vs. AI Agent Floor Simulator"
             >
               <defs>
                 <pattern id="office-tiles" width="28" height="28" patternUnits="userSpaceOnUse">
@@ -1316,16 +1646,16 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
                 fill="#0F172A"
                 fontFamily="Bricolage Grotesque"
               >
-                Sales Closers Floor
+                Sales Agents Floor
               </text>
               <text
-                x="356"
+                x="354"
                 y="38"
                 fontSize="10"
                 fill="#64748B"
                 fontFamily="Plus Jakarta Sans"
               >
-                Click any rep to coach, route leads, or send on coffee break
+                Select any agent to coach, route leads, or schedule a break
               </text>
               <text
                 x="726"
@@ -1339,7 +1669,7 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
                 Cherry-Pick Risk: {profile.cherryPickRiskLevel}
               </text>
 
-              {/* ZONE: AI Voice Concierge Bay */}
+              {/* ZONE: AI Agents Bay */}
               <rect
                 x="224"
                 y="340"
@@ -1358,16 +1688,16 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
                 fill="#0369A1"
                 fontFamily="Bricolage Grotesque"
               >
-                AI Voice Concierge Bay
+                AI Agents Bay
               </text>
               <text
-                x="384"
+                x="332"
                 y="361"
                 fontSize="10"
                 fill="#0284C7"
                 fontFamily="Plus Jakarta Sans"
               >
-                Cold screening ({Math.round(profile.aiColdCaptureShare * 100)}%) &amp; overflow · $0.06/call
+                Cold screening ({routingConfig.useCustomWeights ? routingConfig.timeWindows[routingConfig.activeWindow].coldToAiPct : Math.round(profile.aiColdCaptureShare * 100)}%) &amp; overflow · $0.06/call
               </text>
 
               {/* Routing Guide Lines */}
@@ -1416,19 +1746,22 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
               <line x1="740" y1="382" x2="764" y2="382" stroke="#94A3B8" strokeWidth="1.6" strokeOpacity="0.6" />
 
               {/* LEFT NODE 1: Inbound Pipeline */}
-              <g transform="translate(14, 174)">
-                <rect width="122" height="96" rx="10" fill="#FFFFFF" stroke="#CBD5E1" strokeWidth="1.5" />
-                <text x="11" y="23" fontSize="11" fontWeight="700" fill="#0F172A" fontFamily="Bricolage Grotesque">
+              <g transform="translate(14, 168)">
+                <rect width="122" height="108" rx="10" fill="#FFFFFF" stroke="#CBD5E1" strokeWidth="1.5" />
+                <text x="11" y="22" fontSize="11" fontWeight="700" fill="#0F172A" fontFamily="Bricolage Grotesque">
                   Lead Queue
                 </text>
-                <text x="11" y="42" fontSize="9.5" fill="#475569" fontFamily="Plus Jakarta Sans">
+                <text x="11" y="40" fontSize="9.5" fill="#475569" fontFamily="Plus Jakarta Sans">
                   Hot: {hotLeadSharePct}% · Cold: {100 - hotLeadSharePct}%
                 </text>
-                <text x="11" y="59" fontSize="9.5" fill="#475569" fontFamily="Plus Jakarta Sans">
+                <text x="11" y="56" fontSize="9.5" fill="#475569" fontFamily="Plus Jakarta Sans">
                   Avg Deal: ${avgDealValueUsd}
                 </text>
-                <text x="11" y="80" fontSize="10" fontWeight="600" fill="#0F172A" fontFamily="IBM Plex Mono">
-                  {world.tallies.callsProcessed} routed
+                <text x="11" y="76" fontSize="10" fontWeight="700" fill="#0F172A" fontFamily="IBM Plex Mono">
+                  {world.tallies.dispatchedCount} dispatched
+                </text>
+                <text x="11" y="93" fontSize="9" fill="#64748B" fontFamily="IBM Plex Mono">
+                  {inProgressAndQueuedCount} active{world.waitingQueue.length > 0 ? ` (${world.waitingQueue.length} Q)` : ''}
                 </text>
               </g>
 
@@ -1849,46 +2182,55 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
                 );
               })}
 
-              {/* RIGHT OUTCOME VAULTS */}
-              <g transform="translate(766, 44)">
-                <rect width="138" height="90" rx="10" fill="#ECFDF5" stroke="#059669" strokeWidth="1.6" />
-                <text x="12" y="24" fontSize="11" fontWeight="700" fill="#065F46" fontFamily="Bricolage Grotesque">
-                  Closed-Won ($)
+              {/* RIGHT OUTCOME VAULTS — 100% Exact Reconciled Deal Counts & Dollar Values */}
+              <g transform="translate(766, 36)">
+                <rect width="138" height="104" rx="10" fill="#ECFDF5" stroke="#059669" strokeWidth="1.6" />
+                <text x="12" y="22" fontSize="11" fontWeight="700" fill="#065F46" fontFamily="Bricolage Grotesque">
+                  Closed-Won
                 </text>
-                <text x="12" y="48" fontSize="14" fontWeight="700" fill="#047857" fontFamily="IBM Plex Mono">
+                <text x="12" y="44" fontSize="13.5" fontWeight="700" fill="#047857" fontFamily="IBM Plex Mono">
                   ${world.tallies.closedRevenueUsd.toLocaleString()}
                 </text>
-                <text x="12" y="68" fontSize="9.5" fill="#047857" fontFamily="IBM Plex Mono">
-                  {world.tallies.humanWonCount} Rep · {world.tallies.aiWonCount} AI
+                <text x="12" y="63" fontSize="9.5" fontWeight="600" fill="#047857" fontFamily="IBM Plex Mono">
+                  {totalWonCount} deals ({world.tallies.humanWonCount}S · {world.tallies.aiWonCount}AI)
                 </text>
-                <text x="12" y="81" fontSize="8.5" fill="#065F46" fontFamily="Plus Jakarta Sans">
+                <text x="12" y="80" fontSize="8.5" fill="#065F46" fontFamily="IBM Plex Mono">
                   +${world.tallies.warmTransferRevenueUsd.toLocaleString()} transfers
                 </text>
+                <text x="12" y="95" fontSize="8.5" fill="#065F46" fontFamily="Plus Jakarta Sans">
+                  Booked revenue
+                </text>
               </g>
 
-              <g transform="translate(766, 186)">
-                <rect width="138" height="78" rx="10" fill="#FFFBEB" stroke="#D97706" strokeWidth="1.5" />
-                <text x="12" y="24" fontSize="11" fontWeight="700" fill="#92400E" fontFamily="Bricolage Grotesque">
+              <g transform="translate(766, 178)">
+                <rect width="138" height="92" rx="10" fill="#FFFBEB" stroke="#D97706" strokeWidth="1.5" />
+                <text x="12" y="22" fontSize="11" fontWeight="700" fill="#92400E" fontFamily="Bricolage Grotesque">
                   Returned Deals
                 </text>
-                <text x="12" y="46" fontSize="13" fontWeight="700" fill="#B45309" fontFamily="IBM Plex Mono">
-                  {world.tallies.returnedToQueueCount}
+                <text x="12" y="44" fontSize="13.5" fontWeight="700" fill="#B45309" fontFamily="IBM Plex Mono">
+                  {world.tallies.returnedToQueueCount} deals
                 </text>
-                <text x="12" y="64" fontSize="9" fill="#92400E" fontFamily="Plus Jakarta Sans">
-                  Hand-backs / cherry-pick
+                <text x="12" y="62" fontSize="9.5" fontWeight="600" fill="#B45309" fontFamily="IBM Plex Mono">
+                  ${world.tallies.returnedRevenueUsd.toLocaleString()} pipeline
+                </text>
+                <text x="12" y="79" fontSize="8.5" fill="#92400E" fontFamily="Plus Jakarta Sans">
+                  Hand-backs / re-queued
                 </text>
               </g>
 
-              <g transform="translate(766, 340)">
-                <rect width="138" height="78" rx="10" fill="#F8FAFC" stroke="#94A3B8" strokeWidth="1.5" />
-                <text x="12" y="24" fontSize="11" fontWeight="700" fill="#334155" fontFamily="Bricolage Grotesque">
+              <g transform="translate(766, 330)">
+                <rect width="138" height="92" rx="10" fill="#F8FAFC" stroke="#94A3B8" strokeWidth="1.5" />
+                <text x="12" y="22" fontSize="11" fontWeight="700" fill="#334155" fontFamily="Bricolage Grotesque">
                   Closed Lost
                 </text>
-                <text x="12" y="46" fontSize="13" fontWeight="700" fill="#475569" fontFamily="IBM Plex Mono">
-                  {world.tallies.optOutCount}
+                <text x="12" y="44" fontSize="13.5" fontWeight="700" fill="#475569" fontFamily="IBM Plex Mono">
+                  {world.tallies.optOutCount} deals
                 </text>
-                <text x="12" y="64" fontSize="9" fill="#64748B" fontFamily="Plus Jakarta Sans">
-                  6-mo opt-out / filtered
+                <text x="12" y="62" fontSize="9.5" fontWeight="600" fill="#475569" fontFamily="IBM Plex Mono">
+                  ${world.tallies.closedLostRevenueUsd.toLocaleString()} lost
+                </text>
+                <text x="12" y="79" fontSize="8.5" fill="#64748B" fontFamily="Plus Jakarta Sans">
+                  Opt-out / disqualified
                 </text>
               </g>
 
@@ -1978,6 +2320,32 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
             </svg>
           </div>
 
+          {/* Exact Live Deal Ledger Reconciliation Strip */}
+          <div className="px-5 py-2 border-t border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-700">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="font-semibold text-slate-900">
+                Deal Ledger: {world.tallies.dispatchedCount} Dispatched
+              </span>
+              <span className="text-slate-400">=</span>
+              <span>{inProgressAndQueuedCount} In Progress</span>
+              <span className="text-slate-400">+</span>
+              <span className="text-emerald-700 font-semibold">
+                {totalWonCount} Won (${world.tallies.closedRevenueUsd.toLocaleString()})
+              </span>
+              <span className="text-slate-400">+</span>
+              <span className="text-amber-700 font-semibold">
+                {world.tallies.returnedToQueueCount} Returned (${world.tallies.returnedRevenueUsd.toLocaleString()})
+              </span>
+              <span className="text-slate-400">+</span>
+              <span className="text-slate-600">
+                {world.tallies.optOutCount} Lost (${world.tallies.closedLostRevenueUsd.toLocaleString()})
+              </span>
+            </div>
+            <span className="text-emerald-700 font-semibold whitespace-nowrap">
+              {inProgressAndQueuedCount + resolvedTotalCount}/{world.tallies.dispatchedCount} Matched
+            </span>
+          </div>
+
           {/* Legend & Strategy Note Footer */}
           <div className="px-5 py-3 border-t border-slate-200 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600">
             <div className="flex items-start sm:items-center gap-2">
@@ -1989,23 +2357,23 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
               <span>{profile.executiveSummary}</span>
             </div>
             <div className="flex flex-wrap items-center gap-3 shrink-0 font-mono text-[11px] text-slate-500">
-              <span>Mood Diamond: Emerald = Zone</span>
+              <span>Agent Status: Green = On Target</span>
               <span aria-hidden="true">·</span>
               <span>Amber = Rushing</span>
               <span aria-hidden="true">·</span>
-              <span>Violet = AI Coached</span>
+              <span>Violet = AI Co-Pilot</span>
             </div>
           </div>
         </div>
 
-        {/* RIGHT PANEL (4 Cols): Interactive Sims Rep Inspector + Manager Actions + Live Feed */}
+        {/* RIGHT PANEL (4 Cols): Sales Agent Control Desk + Live Activity Feed */}
         <div className="xl:col-span-4 bg-white border border-slate-200 rounded-xl flex flex-col overflow-hidden">
-          {/* Quick Rep Selector Bar */}
+          {/* Quick Agent Selector Bar */}
           <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 space-y-2">
             <div className="flex items-center justify-between text-xs">
               <span className="font-semibold text-slate-900 inline-flex items-center gap-1.5">
                 <Users className="w-3.5 h-3.5 text-slate-600" />
-                Rep Manager Desk
+                Sales Agent Control Desk
               </span>
               <span className="text-[11px] font-mono text-slate-500">
                 {selectedPlumbob.label}
@@ -2125,7 +2493,7 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
                 className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                Live AI Coach
+                Deploy AI Co-Pilot
               </button>
               <button
                 type="button"
@@ -2133,7 +2501,7 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
                 className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Coffee className="w-3.5 h-3.5" />
-                Coffee Break
+                10-Min Break
               </button>
               <button
                 type="button"
@@ -2141,7 +2509,7 @@ export const ExecutiveFlowCanvas: React.FC<ExecutiveFlowCanvasProps> = ({
                 className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Heart className="w-3.5 h-3.5" />
-                Pep Talk
+                Manager Coaching
               </button>
             </div>
           </div>

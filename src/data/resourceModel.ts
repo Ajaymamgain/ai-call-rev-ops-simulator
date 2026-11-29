@@ -22,6 +22,7 @@ export interface ResourceAllocationMetrics {
   monthlyTotalHumanOpExUsd: number;
   trainingPerAgentMonthlyUsd: number;
   trainingProductivityGainPct: number;
+  trainingCloseLift: number; // multiplier on human close effectiveness (1.00 - 1.08)
   utilizationStatus: 'Under-Utilized' | 'Optimal Band' | 'Peak Load' | 'Overloaded';
 }
 
@@ -75,6 +76,10 @@ export function computeResourceAllocation(
       ? 'Optimal Band'
       : 'Under-Utilized';
 
+  const trainingCloseLift = Number(
+    (1 + 0.08 * (1 - Math.exp(-trainingPerAgentMonthlyUsd / 260))).toFixed(4)
+  );
+
   return {
     targetHumanCallsPerDay,
     callsPerAgentCapacity: Number(callsPerAgentCapacity.toFixed(1)),
@@ -89,6 +94,7 @@ export function computeResourceAllocation(
     monthlyTotalHumanOpExUsd,
     trainingPerAgentMonthlyUsd: Math.round(trainingPerAgentMonthlyUsd),
     trainingProductivityGainPct: Number((productivityBoost * 100).toFixed(1)),
+    trainingCloseLift,
     utilizationStatus,
   };
 }

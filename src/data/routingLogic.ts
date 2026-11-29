@@ -1,4 +1,4 @@
-import { BusinessInputs } from './businessModel';
+import { BusinessInputs, calculateBusinessEconomics } from './businessModel';
 
 export type TimeWindowId = 'opening' | 'midday' | 'afternoon';
 export type SkillTagId = 'objection_closing' | 'warm_transfer_empathy' | 'high_velocity_dialing';
@@ -341,43 +341,8 @@ export function evaluateRoutingLogicImpact(
     0
   );
 
-  // Opening-shift cherry-picking penalty if opening Cold-to-AI is very high (>75%) without pacing
+  // Opening-shift cherry-picking guardrail
   const openingColdAi = config.timeWindows.opening.coldToAiPct;
-  const cherryPickPenalty =
-    openingColdAi > 75 ? ((openingColdAi - 75) / 25) * 0.14 : 0;
-
-  // Warm transfer capture rate rises when threshold is lower (e.g. 60-72) and empathy reps are eligible
-  const eligibleTransferSkills = skills.filter((k) => k.allowWarmTransfer).length;
-  const warmTransferRate =
-    eligibleTransferSkills > 0
-      ? Math.max(0.004, ((95 - config.nlpWarmTransferThreshold) / 35) * 0.016) *
-        (0.7 + eligibleTransferSkills * 0.12)
-      : 0;
-
-  const hotLeads = inputs.dailyLeads * (inputs.hotLeadSharePct / 100);
-  const coldLeads = inputs.dailyLeads - hotLeads;
-
-  const hotHumanCalls = hotLeads * (blendedHotToHumanPct / 100);
-  const hotAiOverflowCalls = hotLeads - hotHumanCalls;
-  const coldAiCalls = coldLeads * (blendedColdToAiPct / 100);
-  const coldHumanCalls = coldLeads - coldAiCalls;
-
-  const totalHumanCalls = hotHumanCalls + coldHumanCalls;
-  const totalAiCalls = hotAiOverflowCalls + coldAiCalls;
-
-  const effectiveHotClose = 0.068 * hotSkillMultiplier * (1 - cherryPickPenalty);
-  const dailyDeals =
-    hotHumanCalls * effectiveHotClose +
-    coldHumanCalls * 0.016 +
-    coldAiCalls * (0.012 + warmTransferRate) +
-    hotAiOverflowCalls * 0.026;
-
-  const dailyRevenueUsd = Math.round(dailyDeals * inputs.avgDealValueUsd);
-  const dailyCostUsd = Math.round(
-    totalHumanCalls * inputs.humanCostPerCallUsd + totalAiCalls * inputs.aiCostPerCallUsd
-  );
-  const dailyNetProfitUsd = dailyRevenueUsd - dailyCostUsd;
-
   const guardrailLabel =
     openingColdAi <= 65
       ? 'Strong Pacing'
@@ -385,15 +350,21 @@ export function evaluateRoutingLogicImpact(
       ? 'Moderate Risk'
       : 'High Cherry-Pick Risk';
 
+  // Delegate to master P&L engine so every dollar & deal count matches Executive Financials 100%
+  const econ = calculateBusinessEconomics({
+    ...inputs,
+    routingConfig: config,
+  });
+
   return {
     blendedHotToHumanPct: Math.round(blendedHotToHumanPct),
     blendedColdToAiPct: Math.round(blendedColdToAiPct),
-    dailyRevenueUsd,
-    dailyCostUsd,
-    dailyNetProfitUsd,
-    monthlyNetProfitUsd: dailyNetProfitUsd * 22,
+    dailyRevenueUsd: econ.dailyRevenueUsd,
+    dailyCostUsd: econ.dailyOperatingCostUsd,
+    dailyNetProfitUsd: econ.dailyNetMarginUsd,
+    monthlyNetProfitUsd: econ.dailyNetMarginUsd * 22,
     hotSkillMultiplier: Number(hotSkillMultiplier.toFixed(2)),
-    estimatedWarmTransfersPerDay: Math.round(coldAiCalls * warmTransferRate),
+    estimatedWarmTransfersPerDay: econ.warmTransferDealsClosed,
     guardrailLabel,
   };
 }

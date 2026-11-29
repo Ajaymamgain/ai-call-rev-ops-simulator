@@ -114,7 +114,7 @@ export const RoutingLogicPanel: React.FC<RoutingLogicPanelProps> = ({
             Routing Logic Configuration
           </h2>
           <p className="text-xs text-slate-600 mt-0.5">
-            Define custom Hot vs. Cold routing weightings by time-of-day shift window and agent skill tag—changes steer the live Call Center Floor Simulator below in real time.
+            Define custom Hot vs. Cold routing weightings by time-of-day shift window and agent skill tag—changes steer the live Sales Agent vs. AI Agent Simulator above and recalculate all deals and financials below in real time.
           </p>
         </div>
 

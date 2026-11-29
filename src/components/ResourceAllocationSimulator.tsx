@@ -102,12 +102,9 @@ export const ResourceAllocationSimulator: React.FC<ResourceAllocationSimulatorPr
         ...inputs,
         floorOccupancyPct: m.salesFloorUtilizationPct,
         humanCostPerCallUsd: m.humanCostPerCallUsd,
+        trainingCloseLift: m.trainingCloseLift,
       });
-      // Training also gently improves human close consistency on top of reduced overflow
-      const trainCloseLift = 1 + 0.08 * (1 - Math.exp(-(b / Math.max(1, agentCount)) / 260));
-      const monthlyNetMarginUsd = Math.round(
-        (econ.dailyRevenueUsd * trainCloseLift - econ.dailyOperatingCostUsd) * 22
-      );
+      const monthlyNetMarginUsd = econ.dailyNetMarginUsd * 22;
       return {
         budgetK: b / 1000,
         label: `$${b / 1000}K`,

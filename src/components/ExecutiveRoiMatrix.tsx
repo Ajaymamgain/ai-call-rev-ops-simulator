@@ -56,7 +56,7 @@ export const ExecutiveRoiMatrix: React.FC<ExecutiveRoiMatrixProps> = ({
     <section id="roi-strategy" className="scroll-mt-20 space-y-4">
       <div>
         <h2 className="text-lg font-semibold tracking-tight text-slate-900">
-          Executive Operating Playbook: Scaling Call Center AI Profitably
+          Executive Operating Playbook: Scaling Sales Agent vs. AI Agent Operations Profitably
         </h2>
         <p className="text-xs text-slate-600 mt-0.5">
           How revenue leaders prevent AI-induced rep cherry-picking and convert automation savings into net top-line growth.
