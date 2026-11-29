@@ -15,6 +15,7 @@ import {
   formatCurrencyCompact,
   STRATEGY_PROFILES,
 } from './data/businessModel';
+import { ExecutiveBriefHeader } from './components/ExecutiveBriefHeader';
 import { ExecutiveFlowCanvas } from './components/ExecutiveFlowCanvas';
 import { ProfitSensitivityTable } from './components/ProfitSensitivityTable';
 import { RoutingLogicPanel } from './components/RoutingLogicPanel';
@@ -34,9 +35,9 @@ import {
 } from './data/resourceModel';
 
 const NAV_LINKS = [
+  { href: '#executive-brief', label: 'RevOps & MarOps Brief' },
   { href: '#live-simulator', label: 'Live Simulator' },
   { href: '#routing-logic', label: 'Time & Routing' },
-  { href: '#live-nlp', label: 'Live NLP Call' },
   { href: '#resource-allocation', label: 'Team & Scripts' },
   { href: '#financials', label: 'Financials & Charts' },
 ];
@@ -215,18 +216,21 @@ export default function App() {
         </div>
       </header>
 
-      {/* Executive Pitch-First Layout: Interactive Simulator First -> Playgrounds -> Financials & Charts Below */}
-      <main className="flex-1 max-w-[1360px] w-full mx-auto px-5 sm:px-6 lg:px-8 py-6 space-y-10">
-        {/* TOP STAGE: Executive Pitch Walkthrough + Compact Live Numbers + Live Sims Call Floor */}
+      {/* Executive Pitch-First Layout: RevOps & MarOps Thesis -> Interactive Simulator -> Playgrounds -> Financials & Charts */}
+      <main className="flex-1 max-w-[1360px] w-full mx-auto px-5 sm:px-6 lg:px-8 py-6 space-y-9">
+        {/* TOP BRIEFING: Core Research Thesis + RevOps & Marketing Ops Operating Blueprint */}
+        <ExecutiveBriefHeader strategy={strategy} onSelectStrategy={applyPitchStory} />
+
+        {/* STAGE 1: Interactive Live Floor + 3-Step Management Pitch Switcher + Compact Headline Scoreboard */}
         <section id="live-simulator" className="scroll-mt-20 space-y-5">
           {/* Clean Executive Header + 3-Step Management Pitch Switcher */}
           <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-slate-200 pb-4">
             <div className="space-y-1">
-              <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">
+              <h2 className="text-xl sm:text-2xl font-semibold tracking-tight text-slate-900">
                 Sales Agent vs. AI Agent: Live Interactive Simulator
-              </h1>
+              </h2>
               <p className="text-sm text-slate-600 max-w-2xl">
-                Present how sales agents, AI Voice agents, and real-time NLP operate together—switch routing scenarios, balance time-of-day splits, and manage floor capacity with live P&amp;L reconciliation.
+                Test the RevOps &amp; Marketing Ops levers live—switch routing scenarios, balance time-of-day splits, and manage floor capacity with 100% P&amp;L reconciliation.
               </p>
             </div>
 
